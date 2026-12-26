@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 26 Dec 2026 22:30:00 +0100
+Subject: [PATCH] win32u: Restore a minimized PS5 window when no other window
+ is left.
+
+DEATHLOOP minimizes its fullscreen window when it loses the focus. At
+startup it loses it to its own message box, and once the player closed
+the box the window stayed minimized: Wine does not activate a minimized
+window in place of one that goes away. The game ran on with sound, but a
+minimized window has an empty client area, so the Direct3D 12 swapchain
+dropped every frame and the screen stayed black.
+
+On Windows the player brings such a window back from the taskbar. There
+is none here. When a top-level window is hidden or destroyed and only
+minimized ones are left, the most recently shown of those now gets the
+driver's activation message. If no window has the foreground when its
+thread reads it, the window is restored and activated.
+
+Whether the window is disabled is checked then, not when the box goes: a
+task-modal box enables the windows it disabled only after it has been
+destroyed, and enabling one does not tell the driver. A box of another
+thread can still have the foreground then although it is hidden already,
+which does not count. Only the window's own thread restores it, so no thread
+waits for another. A window that is minimized while no other goes away is
+left alone, and one that refuses to be restored is not activated.
+---
+diff --git a/dlls/win32u/ps5drv.c b/dlls/win32u/ps5drv.c
+index 099f704..4182ddc 100644
+--- a/dlls/win32u/ps5drv.c
++++ b/dlls/win32u/ps5drv.c
+@@ -80,8 +80,10 @@ enum { PS5_CURSOR_KEEP = 8 };
+ enum { PS5_HOLD_POLL_US = 20000 };
+ /* The dialog box class, #32770 (WC_DIALOG) */
+ #define DIALOG_CLASS_ATOM 32770
+-/* Posted to a top-level window just shown while no window has the foreground */
++/* Posted to a top-level window just shown while no window has the foreground,
++ * or to a minimized one when only minimized windows are left */
+ #define WM_PS5_ACTIVATE_NEWEST WM_WINE_FIRST_DRIVER_MSG
++enum { PS5_WINDOW_SHOWN, PS5_WINDOW_GONE };  /* its wparam: what happened */
+ 
+ struct ps5_window
+ {
+@@ -92,6 +94,7 @@ struct ps5_window
+     BOOL released;          /* a dialog whose thread stopped reading messages while
+                              * presents waited for it: they no longer wait for it */
+     BOOL activatable;       /* shown, not minimized, disabled or WS_EX_NOACTIVATE */
++    BOOL minimized;         /* shown, and minimized */
+     UINT shown_order;       /* show_count when it was last shown */
+ };
+ 
+@@ -536,6 +539,7 @@ static HWND covering_dialog( HWND top, HWND foreground, const HWND *order )
+ }
+ 
+ static HWND last_shown_window(void);
++static HWND last_minimized_window( BOOL enabled );
+ 
+ /* No window manager activates windows here: when no window has the foreground,
+  * the most recently shown one gets it, so keyboard input has somewhere to go
+@@ -548,11 +552,52 @@ static HWND activate_newest_window(void)
+     return hwnd;
+ }
+ 
++/* There is no taskbar to bring a minimized window back from: when a window went
++ * away and only minimized ones are left, restore the most recently shown one,
++ * unless another window has the foreground. A dialog box of another thread can
++ * still have it here although it is hidden already: that one is going. Only the
++ * window's own thread shows it: this one must not wait for another. */
++static void restore_minimized_window(void)
++{
++    HWND hwnd = NtUserGetForegroundWindow();
++
++    if (hwnd && (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE)) return;
++    if (last_shown_window())
++    {
++        activate_newest_window();
++        return;
++    }
++    if (!(hwnd = last_minimized_window( TRUE ))) return;
++    if (NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId())
++    {
++        NtUserPostMessage( hwnd, WM_PS5_ACTIVATE_NEWEST, PS5_WINDOW_GONE, 0 );
++        return;
++    }
++    TRACE( "restoring %p\n", hwnd );
++    NtUserShowWindow( hwnd, SW_RESTORE );
++    /* a window can refuse to be restored (WM_QUERYOPEN) */
++    if (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_MINIMIZE) return;
++    if (NtUserGetForegroundWindow() != hwnd) NtUserSetForegroundWindow( hwnd );
++}
++
++/* A window went away: if only minimized ones are left, have the thread of the
++ * last one look at it. A message box that goes still has the foreground, and
++ * the windows it disabled are enabled only after it is destroyed, so both are
++ * for the message's reader to check. */
++static void window_gone(void)
++{
++    HWND hwnd;
++
++    if (next_input && !last_shown_window() && (hwnd = last_minimized_window( FALSE )))
++        NtUserPostMessage( hwnd, WM_PS5_ACTIVATE_NEWEST, PS5_WINDOW_GONE, 0 );
++}
++
+ static LRESULT ps5_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+ {
+     if (msg == WM_PS5_ACTIVATE_NEWEST)
+     {
+-        activate_newest_window();
++        if (wparam == PS5_WINDOW_GONE) restore_minimized_window();
++        else activate_newest_window();
+         return 0;
+     }
+     FIXME( "got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wparam, (long)lparam );
+@@ -579,7 +624,8 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+     BOOL dialog = shown && get_class_long( hwnd, GCW_ATOM, FALSE ) == DIALOG_CLASS_ATOM;
+     BOOL activatable = shown && !(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & (WS_MINIMIZE | WS_DISABLED)) &&
+                        !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE);
+-    BOOL repaint = FALSE, appeared = FALSE;
++    BOOL minimized = shown && (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_MINIMIZE);
++    BOOL repaint = FALSE, appeared = FALSE, disappeared = FALSE;
+     HWND uncovered[PS5_MAX_WINDOWS];
+     UINT uncovered_count = 0, i;
+     RECT visible;
+@@ -606,6 +652,7 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+          * one moved has only its old place on the screen */
+         repaint = shown && (!window->shown || moved);
+         appeared = shown && !window->shown;
++        disappeared = !shown && window->shown;
+         if (appeared) window->shown_order = ++show_count;
+         if (window->shown && (!shown || moved))
+         {
+@@ -626,6 +673,7 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+         window->shown = shown;
+         window->dialog = dialog;
+         window->activatable = activatable;
++        window->minimized = minimized;
+     }
+     pthread_mutex_unlock( &screen_lock );
+     if (repaint) repaint_window( hwnd );
+@@ -639,14 +687,16 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+     if (appeared && activatable && next_input && !NtUserGetForegroundWindow())
+     {
+         TRACE( "%p shown with no foreground window\n", hwnd );
+-        NtUserPostMessage( hwnd, WM_PS5_ACTIVATE_NEWEST, 0, 0 );
++        NtUserPostMessage( hwnd, WM_PS5_ACTIVATE_NEWEST, PS5_WINDOW_SHOWN, 0 );
+     }
++    if (disappeared) window_gone();
+     tell_dialog( NtUserGetForegroundWindow() );
+ }
+ 
+ static void ps5_DestroyWindow( HWND hwnd )
+ {
+     struct ps5_window *window;
++    BOOL disappeared = FALSE;
+     HWND uncovered[PS5_MAX_WINDOWS];
+     UINT uncovered_count = 0, i;
+ 
+@@ -656,6 +706,7 @@ static void ps5_DestroyWindow( HWND hwnd )
+         layout_generation++;
+         if (window->shown)
+         {
++            disappeared = TRUE;
+             clear_screen_rect( &window->visible );
+             uncovered_count = windows_under( hwnd, &window->visible, uncovered );
+             present_screen_for_change();
+@@ -665,6 +716,7 @@ static void ps5_DestroyWindow( HWND hwnd )
+     }
+     pthread_mutex_unlock( &screen_lock );
+     for (i = 0; i < uncovered_count; i++) repaint_window( uncovered[i] );
++    if (disappeared) window_gone();
+     tell_dialog( NtUserGetForegroundWindow() );
+ }
+ 
+@@ -716,6 +768,30 @@ static HWND last_shown_window(void)
+     return hwnd;
+ }
+ 
++/* the most recently shown top-level window that is minimized and may be
++ * activated, and with enabled not disabled, or 0. The styles are read now:
++ * changing one (a dialog box disables and enables windows) tells the driver
++ * nothing. */
++static HWND last_minimized_window( BOOL enabled )
++{
++    HWND hwnd, found = 0;
++    UINT i, shown_order, order = 0;
++
++    for (i = 0; i < PS5_MAX_WINDOWS; i++)
++    {
++        pthread_mutex_lock( &screen_lock );
++        hwnd = i < window_count && windows[i].shown && windows[i].minimized ? windows[i].hwnd : 0;
++        shown_order = windows[i].shown_order;
++        pthread_mutex_unlock( &screen_lock );
++        if (!hwnd || (found && (int)(shown_order - order) <= 0)) continue;
++        if (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE) continue;
++        if (enabled && (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_DISABLED)) continue;
++        found = hwnd;
++        order = shown_order;
++    }
++    return found;
++}
++
+ /* Windows wheel messages carry a signed 16-bit delta; cap a single poll
+  * before multiplying so rapid free-spin or a corrupt report cannot wrap. */
+ static void send_wheel( HWND hwnd, INT ticks )
+-- 
+2.50.1

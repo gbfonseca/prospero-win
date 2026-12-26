@@ -159,6 +159,7 @@ tools/bench_7zip.py
 tests/test_bench_7zip.py
 docs/DBT_BENCHMARK.md
 tests/test_docs_links.py
+tests/test_wine_minimized_window_restore.py
 tests/test_wine_runtime_manifest.py
 tools/build_wine_runtime.sh
 tools/validate_wine_runtime.py
@@ -937,3 +938,4 @@ wine/patches/1075-advapi32-use-the-registry-store-when-there-is-no-mount-manager
 wine/patches/1076-winebus-ps5-show-usb-xbox-360-controllers-as-title-controllers.patch
 wine/patches/1077-xinput-report-an-attached-usb-controllers-subtype-on-ps5.patch
 wine/patches/1078-ntdll-refuse-process-ids-the-server-never-handed-out.patch
+wine/patches/1079-win32u-ps5-restore-a-minimized-window-when-no-other-is-left.patch

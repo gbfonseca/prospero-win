@@ -31,22 +31,31 @@ import tempfile
 from test_wine_pad_notice import function, patched_ps5drv
 
 FIX = "1070-win32u-ps5-activate-a-window-shown-while-none-has-the-foreground.patch"
+# Builds on 1070, so the control goes without it too; its own test is test_wine_minimized_window_restore.py.
+RESTORE = "1079-win32u-ps5-restore-a-minimized-window-when-no-other-is-left.patch"
 
 
 def driver_code(source):
     """The window list, the activation message and the functions under test, from ps5drv.c."""
     # the declaration that lets the window functions use last_shown_window before its definition
     source = source.replace("static HWND last_shown_window(void);\n", "")
+    source = source.replace("static HWND last_minimized_window( BOOL enabled );\n", "")
     start = source.index("struct ps5_window\n{")
     window = source[start:source.index("};", start) + 2]
     define = next(line for line in source.splitlines() if line.startswith("#define WM_PS5_ACTIVATE_NEWEST "))
+    # 1079's message parameter, not in its control
+    define += "".join("\n" + line for line in source.splitlines() if line.startswith("enum { PS5_WINDOW_SHOWN"))
     parts = [define, window, function(source, "static struct ps5_window *find_window( HWND hwnd )")]
     for signature in ("static HWND last_shown_window(void)",
+                      "static HWND last_minimized_window( BOOL enabled )",
                       "static HWND activate_newest_window(void)",
+                      "static void restore_minimized_window(void)",
+                      "static void window_gone(void)",
                       "static LRESULT ps5_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )",
                       "static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, "
                       "UINT swp_flags,"):
-        parts.append(function(source, signature))
+        if signature in source:
+            parts.append(function(source, signature))
     return "\n\n".join(parts) + "\n"
 
 
@@ -121,7 +130,11 @@ static HWND parents[16];
 static HWND foreground_model;
 static int set_foreground_calls;
 static int in_set_window_pos;      /* inside the SetWindowPos that runs WindowPosChanged */
-static struct { HWND hwnd; UINT msg; } posted[16];
+static struct { HWND hwnd; UINT msg; WPARAM wparam; } posted[16];
+static unsigned threads[16];       /* each window's thread; the reading one is current_thread */
+static unsigned current_thread;
+static int refuse_restore;         /* the window answers WM_QUERYOPEN with FALSE */
+static unsigned GetCurrentThreadId(void) { return current_thread; }
 static int posted_count;
 static int input_model = 1;        /* the title's input is there (not a helper process) */
 static int fake_next_input(void *input) { (void)input; return 0; }
@@ -139,10 +152,21 @@ static BOOL NtUserSetForegroundWindow(HWND hwnd)
     foreground_model = hwnd;
     return TRUE;
 }
+#define SW_RESTORE 9
+static int restore_calls;
+static BOOL NtUserShowWindow(HWND hwnd, int command)
+{
+    assert(!in_set_window_pos && !lock_held && command == SW_RESTORE);
+    assert(threads[(uintptr_t)hwnd] == current_thread);   /* else it waits for that thread */
+    restore_calls++;
+    if (!refuse_restore) styles[(uintptr_t)hwnd] &= ~WS_MINIMIZE;
+    return TRUE;
+}
 static BOOL NtUserPostMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
-    assert(!lock_held && !wparam && !lparam);
+    assert(!lock_held && !lparam);
     posted[posted_count].hwnd = hwnd;
+    posted[posted_count].wparam = wparam;
     posted[posted_count++].msg = msg;
     return TRUE;
 }
@@ -151,6 +175,7 @@ static long NtUserGetWindowLongW(HWND hwnd, int index)
     assert(index == GWL_STYLE || index == GWL_EXSTYLE);
     return index == GWL_STYLE ? styles[(uintptr_t)hwnd] : ex_styles[(uintptr_t)hwnd];
 }
+static unsigned NtUserGetWindowThread(HWND hwnd, unsigned *process) { assert(!process); return threads[(uintptr_t)hwnd]; }
 static HWND NtUserGetAncestor(HWND hwnd, UINT how) { assert(how == GA_PARENT); return parents[(uintptr_t)hwnd] ? parents[(uintptr_t)hwnd] : DESKTOP; }
 static HWND get_desktop_window(void) { return DESKTOP; }
 static unsigned get_class_long(HWND hwnd, int index, BOOL ansi) { (void)hwnd; (void)index; (void)ansi; return 0; }
@@ -175,6 +200,8 @@ static void reset(void)
     memset(styles, 0, sizeof(styles));
     memset(ex_styles, 0, sizeof(ex_styles));
     memset(parents, 0, sizeof(parents));
+    memset(threads, 0, sizeof(threads));
+    current_thread = refuse_restore = 0;
     foreground_model = 0;
     set_foreground_calls = posted_count = 0;
     next_input = input_model ? fake_next_input : NULL;
@@ -195,7 +222,8 @@ static void pump(void)
 {
     for (int i = 0; i < posted_count; i++) {
         assert(posted[i].msg == WM_PS5_ACTIVATE_NEWEST);
-        assert(ps5_WindowMessage(posted[i].hwnd, posted[i].msg, 0, 0) == 0);
+        current_thread = threads[(uintptr_t)posted[i].hwnd];
+        assert(ps5_WindowMessage(posted[i].hwnd, posted[i].msg, posted[i].wparam, 0) == 0);
     }
     posted_count = 0;
 }
@@ -319,10 +347,10 @@ int main(void)
 '''
 
 
-def build_and_run(folder, name, code):
+def build_and_run(folder, name, code, harness=HARNESS):
     start = code.index("struct ps5_window\n{")
     end = code.index("};", start) + 2
-    harness = HARNESS.replace("/*WINDOWS*/", code[:end]).replace("/*CODE*/", code[end:])
+    harness = harness.replace("/*WINDOWS*/", code[:end]).replace("/*CODE*/", code[end:])
     (folder / f"{name}.c").write_text(harness)
     command = shlex.split(os.environ.get("CC", "cc")) + shlex.split(os.environ.get("CFLAGS", "-O2"))
     # -UNDEBUG: the checks are asserts, and inherited flags must not turn them off.
@@ -333,7 +361,7 @@ def build_and_run(folder, name, code):
 
 def main():
     source = patched_ps5drv()
-    control = patched_ps5drv(skip={FIX})
+    control = patched_ps5drv(skip={FIX, RESTORE})
     assert "WM_PS5_ACTIVATE_NEWEST" not in control, "the control build already activates a shown window"
     assert "NtUserPostMessage" not in function(control, "static void ps5_WindowPosChanged( HWND hwnd, "
                                                         "HWND insert_after, HWND owner_hint, UINT swp_flags,")

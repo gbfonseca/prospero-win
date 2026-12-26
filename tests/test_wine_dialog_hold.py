@@ -29,7 +29,8 @@ from test_wine_pad_notice import function, patched_ps5drv
 
 FIX = "1057-win32u-ps5-show-a-dialog-box-over-a-presenting-swapchain.patch"
 # Later patches of ps5drv.c written on top of 1057's, which apply only with it
-ON_FIX = {"1070-win32u-ps5-activate-a-window-shown-while-none-has-the-foreground.patch"}
+ON_FIX = {"1070-win32u-ps5-activate-a-window-shown-while-none-has-the-foreground.patch",
+          "1079-win32u-ps5-restore-a-minimized-window-when-no-other-is-left.patch"}
 
 
 def driver_code(source):
