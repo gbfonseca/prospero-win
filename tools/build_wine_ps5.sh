@@ -683,6 +683,7 @@ if [ "$prx_status" = 0 ]; then
         pw_wineserver_section_callbacks \
         pw_wineserver_mutex_backend \
         pw_wineserver_sync_backend \
+        pw_wineserver_ptid_limit \
         pw_cwd_share_changes
     python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/wowprospero_desc.c" __wine_unix_call_funcs
     python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/wineps5_desc.c" \

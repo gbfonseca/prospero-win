@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 26 Dec 2026 22:30:00 +0100
+Subject: [PATCH] ntdll: Refuse process ids the server never handed out without a request.
+
+DEATHLOOP looks for another process whose memory it can read by calling
+OpenProcess with every id from 900 to 39999, and does it again for each of
+the 68 functions it protects until it finds one. Windows always has one. A
+title runs only its own process, so every pass fails, and at 62 us for a
+request through the server thread the game spent three minutes on its
+loading screen, which looked like a hang.
+
+The in-process server now shares the lowest id above every process and
+thread id it has handed out. NtOpenProcess reads it and answers
+STATUS_INVALID_CID for an id at or above it, as the server would. Ids are
+handed out in order and reused, so the limit only grows and stays low. It is
+raised before the new id leaves the server, so an id a program got from
+anywhere is always below it and still goes to the server.
+---
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 24e503b..6277337 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -2405,26 +2405,30 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class,
+ /**********************************************************************
+  *           NtOpenProcess  (NTDLL.@)
+  */
+ NTSTATUS WINAPI NtOpenProcess( HANDLE *handle, ACCESS_MASK access,
+                                const OBJECT_ATTRIBUTES *attr, const CLIENT_ID *id )
+ {
+     unsigned int status;
+ 
+     *handle = 0;
+ 
++    /* a program that looks for processes by trying every id asks about tens of
++     * thousands that never existed */
++    if (server_ptid_never_used( HandleToULong( id->UniqueProcess ) )) return STATUS_INVALID_CID;
++
+     SERVER_START_REQ( open_process )
+     {
+         req->pid        = HandleToULong( id->UniqueProcess );
+         req->access     = access;
+         req->attributes = attr ? attr->Attributes : 0;
+         status = wine_server_call( req );
+         if (!status) *handle = wine_server_ptr_handle( reply->handle );
+     }
+     SERVER_END_REQ;
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           NtSuspendProcess  (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index cc357ac..15c3495 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -320,6 +320,8 @@ ULONGLONG ps5_now_us(void)
+ #ifdef WINE_INPROCESS_SERVER
+ /* the in-process server runs some requests on the calling thread */
+ static int (*call_server_direct)( unsigned int tid, client_ptr_t teb, struct __server_request_info *req );
++/* the lowest id above every process and thread id the server has handed out */
++static const unsigned int *server_ptid_limit;
+ static int (*try_server_mutex)( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
+                                 int release, unsigned int *status, unsigned int *prev_count );
+ /* Advisory only: a full handle observed to have another type skips the
+@@ -707,6 +709,22 @@ unsigned int server_call_unlocked( void *req_ptr )
+ }
+ 
+ 
++/***********************************************************************
++ *           server_ptid_never_used
++ *
++ * Whether no process or thread has ever had this id. FALSE means that only
++ * the server can tell.
++ */
++BOOL server_ptid_never_used( unsigned int id )
++{
++#ifdef WINE_INPROCESS_SERVER
++    return server_ptid_limit && id >= __atomic_load_n( server_ptid_limit, __ATOMIC_ACQUIRE );
++#else
++    return FALSE;
++#endif
++}
++
++
+ /***********************************************************************
+  *           wine_server_call
+  *
+@@ -2045,6 +2063,10 @@ static int connect_inprocess_server(void)
+     if ((fd = connect_server( nls_dir )) == -1)
+         fatal_error( "the in-process server %s did not start\n", module_path );
+     unregister_server_thread = dlsym( module, "pw_wine_thread_unregister" );
++    {
++        const unsigned int *(*ptid_limit)(void) = dlsym( module, "pw_wineserver_ptid_limit" );
++        if (ptid_limit) server_ptid_limit = ptid_limit();
++    }
+     /* WINE_PS5_SERVER_DIRECT=0 sends every request through the server thread */
+     p = getenv( "WINE_PS5_SERVER_DIRECT" );
+     if (!p || strcmp( p, "0" )) call_server_direct = dlsym( module, "pw_wineserver_call_direct" );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 2309b3f..cdd82e2 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -257,6 +257,7 @@ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_
+ extern void start_server( BOOL debug );
+ 
+ extern unsigned int server_call_unlocked( void *req_ptr );
++extern BOOL server_ptid_never_used( unsigned int id );
+ extern unsigned int server_try_fast_mutex( HANDLE handle, int release, const LARGE_INTEGER *timeout,
+                                            LONG *prev_count );
+ extern void server_clear_fast_mutex_hint( HANDLE handle );
+diff --git a/server/process.c b/server/process.c
+index a0d95f4..b47a626 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -425,41 +425,58 @@ static void kill_all_processes(void);
+ static unsigned int index_from_ptid(unsigned int id) { return id / 4; }
+ static unsigned int ptid_from_index(unsigned int index) { return index * 4; }
+ 
++#ifdef WINE_INPROCESS_SERVER
++/* The lowest id above every process and thread id handed out so far. It only
++ * grows, and it is raised before the new id leaves the server, so an id at or
++ * above it has never existed: ntdll reads it to refuse such an id without a
++ * request. */
++static unsigned int ptid_limit = PTID_OFFSET * 4;
++
++DECLSPEC_EXPORT const unsigned int *pw_wineserver_ptid_limit(void)
++{
++    return &ptid_limit;
++}
++#endif
++
+ /* allocate a new process or thread id */
+ unsigned int alloc_ptid( void *ptr )
+ {
+     struct ptid_entry *entry;
+     unsigned int index;
+ 
+     if (used_ptid_entries < alloc_ptid_entries)
+     {
+         index = used_ptid_entries + PTID_OFFSET;
+         entry = &ptid_entries[used_ptid_entries++];
+     }
+     else if (next_free_ptid && num_free_ptids >= 256)
+     {
+         index = next_free_ptid;
+         entry = &ptid_entries[index - PTID_OFFSET];
+         if (!(next_free_ptid = entry->next)) last_free_ptid = 0;
+         num_free_ptids--;
+     }
+     else  /* need to grow the array */
+     {
+         unsigned int count = alloc_ptid_entries + (alloc_ptid_entries / 2);
+         if (!count) count = 512;
+         if (!(entry = realloc( ptid_entries, count * sizeof(*entry) )))
+         {
+             set_error( STATUS_NO_MEMORY );
+             return 0;
+         }
+         ptid_entries = entry;
+         alloc_ptid_entries = count;
+         index = used_ptid_entries + PTID_OFFSET;
+         entry = &ptid_entries[used_ptid_entries++];
+     }
+ 
+     entry->ptr = ptr;
++#ifdef WINE_INPROCESS_SERVER
++    if (ptid_from_index( index ) >= ptid_limit)
++        __atomic_store_n( &ptid_limit, ptid_from_index( index + 1 ), __ATOMIC_RELEASE );
++#endif
+     return ptid_from_index( index );
+ }
+ 
+ /* free a process or thread id */
+-- 
+2.50.1
