@@ -1309,6 +1309,21 @@ void pw_game_input_init(PwGameInput *input)
     for (size_t i = 0; i < PW_GAME_BUTTON_COUNT; i++) input->bindings[i].mask = buttons[i].mask;
 }
 
+/* Programs that hang without thread_scheduling. DEATHLOOP's job threads spin
+ * while they wait for each other: once 13 of them do on a title's 13 CPUs,
+ * SCHED_FIFO never runs the thread they wait for. */
+static const char *const scheduling_programs[] = { "deathloop.exe" };
+
+static int needs_thread_scheduling(const char *executable)
+{
+    const char *name = executable;
+
+    for (const char *c = executable; *c; c++) if (*c == '\\' || *c == '/' || *c == ':') name = c + 1;
+    for (size_t i = 0; i < sizeof(scheduling_programs) / sizeof(scheduling_programs[0]); i++)
+        if (is((const uint8_t *)name, strlen(name), scheduling_programs[i])) return 1;
+    return 0;
+}
+
 int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *profile)
 {
     PwGameProfile parsed;
@@ -1325,10 +1340,13 @@ int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *pr
     parsed.display.refresh = 60;
     parsed.audio.volume = PW_GAME_VOLUME_MAX;
     parsed.audio.microphone = 1;
+    parsed.runtime.thread_scheduling = -1;  /* unset until a line sets it */
     if ((status = parse_sections(bytes, length, &parsed, NULL, &application_end)) != PW_OK)
         return status;
     if ((status = pw_app_profile_parse(bytes, application_end, &parsed.app)) != PW_OK)
         return status;
+    if (parsed.runtime.thread_scheduling < 0)
+        parsed.runtime.thread_scheduling = needs_thread_scheduling(parsed.app.executable);
     if (parsed.input.map.on && (status = map_finish(&parsed.input.map)) != PW_OK) return status;
     if (parsed.launcher_input.map.on && (status = map_finish(&parsed.launcher_input.map)) != PW_OK) return status;
     /* show_fps and menu set the HUD variable themselves (pw_game_graphics_env). */

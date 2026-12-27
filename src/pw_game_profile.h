@@ -150,7 +150,8 @@
  *   [runtime]
  *   thread_scheduling = true    ; Windows threads take turns and get their
  *                               ; priorities (WINE_PS5_SCHED=1); true/false
- *                               ; or 1/0, default false
+ *                               ; or 1/0, default false, true for a game
+ *                               ; known to hang without it (Deathloop.exe)
  *   cpu = native                ; a 32-bit game's CPU backend: native (runs
  *                               ; its code directly, with Vulkan batching) or
  *                               ; translator (wowprospero); default native,

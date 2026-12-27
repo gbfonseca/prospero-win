@@ -1485,7 +1485,8 @@ The title runs one game per process (`src/pw_wine_launch.h`):
       the game's threads take turns on the CPUs, and threads the game raises
       above normal priority get a higher priority on the console too. It
       can help a game that keeps many threads busy at once. Off unless set
-      to `true` (or `1`); the log shows it (`PW_WINE64 runtime`).
+      to `true` (or `1`), except for a game known to hang without it
+      (`Deathloop.exe`), where only `false` turns it off; the log shows it (`PW_WINE64 runtime`).
     - `cpu = native` or `cpu = translator` chooses a 32-bit game's CPU
       backend. Without it, a 32-bit game runs on the native WoW64 CPU
       (`wow64native.dll`); `cpu = translator` selects `wowprospero.dll`.

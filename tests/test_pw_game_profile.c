@@ -9,6 +9,9 @@
             "executable = C:\\Games\\Pinball\\PINBALL.EXE\nworking_directory = C:\\Games\\Pinball\n" \
             "prefix = default\nruntime = wine-wow64\narchitecture = pe32\ngraphics = gdi\n"
 
+#define APP_EXE(exe) "[application]\nid = g\nname = G\nexecutable = " exe "\n" \
+    "working_directory = C:\\\nprefix = default\nruntime = wine-wow64\narchitecture = pe64\ngraphics = dxvk\n"
+
 static int parse(const char *text, PwGameProfile *profile)
 {
     return pw_game_profile_parse((const uint8_t *)text, strlen(text), profile);
@@ -339,6 +342,17 @@ static void test_runtime(void)
     assert(parse(APP "[runtime]\nthread_scheduling = FALSE\n", &p) == PW_OK);
     assert(!p.runtime.thread_scheduling && pw_game_runtime_env(&p.runtime, env) == 0);
     assert(pw_game_runtime_env(NULL, env) == 0 && pw_game_runtime_env(&p.runtime, NULL) == 0);
+    /* On by itself for a program that hangs without it, in any folder and
+     * case, unless the profile says false; not for a similar name. */
+    assert(parse(APP_EXE("C:\\Games\\DEATHLOOP\\Deathloop.exe"), &p) == PW_OK);
+    assert(p.runtime.thread_scheduling == 1 && pw_game_runtime_env(&p.runtime, env) == 1);
+    assert(!strcmp(env[0].name, "WINE_PS5_SCHED") && !strcmp(env[0].value, "1"));
+    assert(parse(APP_EXE("C:\\DEATHLOOP.EXE") "[runtime]\nshared_input = 1\n", &p) == PW_OK);
+    assert(p.runtime.thread_scheduling == 1);
+    assert(parse(APP_EXE("C:\\Deathloop.exe") "[runtime]\nthread_scheduling = false\n", &p) == PW_OK);
+    assert(!p.runtime.thread_scheduling && pw_game_runtime_env(&p.runtime, env) == 0);
+    assert(parse(APP_EXE("C:\\Deathloop.exe\\NotDeathloop.exe"), &p) == PW_OK);
+    assert(!p.runtime.thread_scheduling);
 
     /* shared_input reaches Wine; fast_clock is only a flag, the title
      * measures the TSC and sets the clock variables itself. */
